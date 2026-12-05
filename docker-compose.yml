@@ -69,6 +69,7 @@ services:
     ports:
       - "25565:25565"
       - "19132:19132/udp"
+      - "19132:19132/tcp"  # NetherNet signaling (Geyser 2.12.1+)
     command: >
       bash -c "java -Xms1G -Xmx1G -XX:+UseG1GC -XX:G1HeapRegionSize=4M
       -XX:+UnlockExperimentalVMOptions -XX:+ParallelRefProcEnabled
