@@ -288,6 +288,20 @@ services:
       - "/mnt/array/roms (big):/roms-big:ro"
     user: "1000:1000"
 
+  # OCR index for the synced memes folder (2026-12-10). Tesseract only, no
+  # network calls: it writes memes.json beside the images. The bind is the
+  # Syncthing folder itself, so anything any device adds gets read here.
+  memes-ocr:
+    build: ./memes-ocr
+    container_name: memes-ocr
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=America/Los_Angeles
+      - POLL_SECONDS=10
+    volumes:
+      - /home/delta/doritostash/memes:/memes
+
 networks:
   mc-internal:
     # Internal network for minecraft <-> opencode communication
