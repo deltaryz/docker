@@ -270,6 +270,24 @@ services:
       - "38008:38008/udp"
     restart: unless-stopped
 
+  # Soulseek (moved here from atybox 2026-12-10). Both shares are plain binds: the
+  # array is local to this box, so unlike on atybox there is no NFS volume that can
+  # fail to mount and take the whole container down with it.
+  slskd:
+    image: slskd/slskd:latest
+    container_name: slskd
+    restart: unless-stopped
+    ports:
+      - "5030:5030"      # web UI / API
+      - "50300:50300"    # peers (obfuscated listening port)
+    environment:
+      - SLSKD_REMOTE_CONFIGURATION=true
+    volumes:
+      - /mnt/array/slskd-data:/app
+      - /mnt/array/music:/music:ro
+      - "/mnt/array/roms (big):/roms-big:ro"
+    user: "1000:1000"
+
 networks:
   mc-internal:
     # Internal network for minecraft <-> opencode communication
