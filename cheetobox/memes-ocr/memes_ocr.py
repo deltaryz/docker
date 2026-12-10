@@ -14,6 +14,7 @@ Design notes:
   * Animated GIFs are read from the first frame; PSD/AI/design files and videos
     are ignored entirely.
 """
+import hashlib
 import json
 import os
 import re
@@ -108,6 +109,19 @@ def clean(text):
     return '\n'.join(lines)
 
 
+def digest(path, chunk=1 << 20):
+    """Content hash: Syncthing can touch mtimes and a re-sync rewrites the file
+    without changing a byte, so mtime is not evidence that anything changed."""
+    h = hashlib.sha256()
+    try:
+        with open(path, 'rb') as fh:
+            for block in iter(lambda: fh.read(chunk), b''):
+                h.update(block)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
 def scan():
     found = {}
     for dirpath, dirnames, filenames in os.walk(ROOT):
@@ -162,13 +176,20 @@ def main():
         flags_changed = False
         for rel, (full, size, mtime) in found.items():
             entry = files.get(rel)
-            if (entry and entry.get('size') == size and entry.get('mtime') == mtime
-                    and entry.get('ocr_version') == OCR_VERSION):
+            sha = digest(full)
+            if entry and sha and entry.get('sha256') == sha and entry.get('ocr_version') == OCR_VERSION:
                 if entry.get('present') is False:
                     entry['present'] = True
                     flags_changed = True
                 continue
-            todo.append((rel, full, size, mtime))
+            if (entry and sha and not entry.get('sha256') and entry.get('ocr_version') == OCR_VERSION
+                    and entry.get('size') == size):
+                # migrating from the size/mtime index: record the hash, keep the text
+                entry['sha256'] = sha
+                entry['mtime'] = mtime
+                flags_changed = True
+                continue
+            todo.append((rel, full, size, mtime, sha))
         # keep the text of files that are temporarily absent
         for rel, entry in files.items():
             if rel not in found and entry.get('present', True):
@@ -182,12 +203,13 @@ def main():
             todo = todo[:BATCH]
         elif todo:
             log(f'{len(todo)} image(s) to read')
-        for count, (rel, full, size, mtime) in enumerate(todo, 1):
+        for count, (rel, full, size, mtime, sha) in enumerate(todo, 1):
             started = time.time()
             text = ocr(full)
             files[rel] = {
                 'size': size,
                 'mtime': mtime,
+                'sha256': sha,
                 'ocr': text,
                 'chars': len(text),
                 'present': True,
