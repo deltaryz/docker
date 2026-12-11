@@ -12,9 +12,9 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir pillow
 
-COPY memes_ocr.py /usr/local/bin/memes_ocr.py
-RUN chmod 755 /usr/local/bin/memes_ocr.py
+COPY meme_librarian.py /usr/local/bin/meme_librarian.py
+RUN chmod 755 /usr/local/bin/meme_librarian.py
 
 # /memes is the synced folder (bind-mounted); memes.json is written beside the images.
 VOLUME ["/memes"]
-ENTRYPOINT ["python3", "/usr/local/bin/memes_ocr.py"]
+ENTRYPOINT ["python3", "/usr/local/bin/meme_librarian.py"]
