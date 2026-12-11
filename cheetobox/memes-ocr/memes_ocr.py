@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
-"""Watch a folder of images and keep an adjacent memes.json of OCR text.
+"""Watch a folder of images and keep an adjacent memes.json of OCR + VLM text.
 
-Design notes:
-  * Tesseract only (no network, no API, no model downloads) so it keeps working
-    offline and costs nothing per image.
-  * The JSON is an index, not a cache: an entry is keyed by relative path and
-    keeps the size/mtime it was read at, so an edited file is re-read and an
-    unchanged one is skipped. Entries for files that vanish are kept and marked
-    present:false rather than deleted -- a synced folder drops files for a few
-    seconds during a big move and we do not want to lose the text.
-  * Writes are atomic (tmp file in the same directory + os.replace) because this
-    folder is synced by Syncthing: a half-written JSON would propagate.
-  * Animated GIFs are read from the first frame; PSD/AI/design files and videos
-    are ignored entirely.
+Two analyses per image, always both:
+  * `ocr`  — Tesseract, cheap, offline, always available.
+  * `qwen` — a vision model on the LAN (LM Studio), which reads dense/structured
+             text far better and also describes the picture.
+
+The VLM half is optional infrastructure: LM Studio may be off, mid-restart, or
+the model may refuse to load. Nothing here ever starts LM Studio — it only
+notices whether it is reachable, and backs off for a while after two failures
+in a row. Images keep their Tesseract text meanwhile, and the next pass picks
+up whatever is still missing `qwen`.
+
+Other rules, learned the hard way:
+  * Re-read a file only when its sha256 changes (Syncthing rewrites files and
+    touches mtimes without changing a byte), or when a version constant below
+    is bumped.
+  * Work is done in slices with a rescan between them, so a file dropped in
+    mid-backfill is picked up promptly; never-seen files go first.
+  * The index is written after every single analysis, so it can be watched live.
+    Writes are atomic (temp file in the same directory + rename) because
+    Syncthing would otherwise propagate a half-written JSON.
+  * Entries for files that vanish stay, flagged present:false — a sync drop-out
+    looks exactly like a delete.
 """
+import base64
 import hashlib
 import json
 import os
@@ -22,41 +33,65 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 ROOT = os.environ.get('MEMES_ROOT', '/memes')
 INDEX = os.path.join(ROOT, 'memes.json')
 POLL = int(os.environ.get('POLL_SECONDS', '10'))
-# Cap the work done between rescans. A first run over a few hundred images
-# would otherwise hold the loop for minutes and a file dropped in mid-backfill
-# would sit unindexed until it finished.
-BATCH = int(os.environ.get('BATCH_SIZE', '50'))
+BATCH = int(os.environ.get('BATCH_SIZE', '25'))
 IMAGE_EXT = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tif', '.tiff'}
-SKIP_SUFFIX = '.sync-conflict'  # Syncthing conflict copies are noise, not memes
+SKIP_SUFFIX = '.sync-conflict'
 
-# Tesseract on meme text: default PSM 3 for multi-line, falling back to 6
-# (assume one uniform block) and 11 (sparse text) when the image is mostly art.
 PSM_MODES = ('3', '6', '11')
+OCR_VERSION = 2          # bump to re-run every Tesseract reading
+QWEN_VERSION = 1         # bump to re-run every VLM analysis
 
-# Bump when the preprocessing/reading changes, so every entry is read again.
-# v2: upscale small images and composite transparency onto white first.
-OCR_VERSION = 2
+LM_URL = os.environ.get('LM_URL', 'http://192.168.69.132:1234')
+LM_MODEL = os.environ.get('LM_MODEL', 'qwen3-vl-8b@q8_0')
+LM_RETRY = int(os.environ.get('LM_RETRY_SECONDS', '120'))      # poll while down
+LM_COOLDOWN = int(os.environ.get('LM_COOLDOWN_SECONDS', '600'))  # after 2 errors
+LM_MAX_ERRORS = 2
+QWEN_PROMPT = (
+    'Accurately transcribe all text in the image, and note the layout and styling '
+    'of the text. In a separate paragraph, describe the image and any objects or '
+    'figures depicted in it. Do not explain the humor or the context/history, just '
+    'describe objectively what is present and observable in the image.')
+
+# VLM availability state, module-level so the loop can consult it cheaply.
+lm_state = {'up': None, 'errors': 0, 'cooldown_until': 0.0, 'last_error': ''}
 
 
 def log(msg):
     print(time.strftime('%Y-%m-%dT%H:%M:%S'), msg, flush=True)
 
 
-def prepare(path):
-    """Return a path to a PNG that tesseract reads better than the original.
+# ---------------------------------------------------------------- file hashing
 
-    Memes are small and often transparent; both hurt recognition badly, so
-    anything under ~1000px wide is doubled and any alpha is flattened onto
-    white. Returns the original path when nothing needed changing.
+def digest(path, chunk=1 << 20):
+    h = hashlib.sha256()
+    try:
+        with open(path, 'rb') as fh:
+            for block in iter(lambda: fh.read(chunk), b''):
+                h.update(block)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+# ------------------------------------------------------------------- tesseract
+
+def prepare(path):
+    """Return a PNG path tesseract reads better than the original.
+
+    Memes are small and often transparent; both hurt recognition, so sub-1000px
+    images are upscaled and alpha is flattened onto white. Returns the original
+    path when nothing needed changing.
     """
     from PIL import Image
     try:
         im = Image.open(path)
-        im.seek(0)                      # first frame of an animation
+        im.seek(0)
         im.load()
     except Exception:
         return path
@@ -77,22 +112,26 @@ def prepare(path):
     return scaled
 
 
+def clean(text):
+    text = text.replace('\x0c', '\n')
+    lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in text.splitlines()]
+    return '\n'.join(ln for ln in lines if ln)
+
+
 def ocr(path):
-    """Return the best of a few page-segmentation modes (longest non-empty text)."""
+    """Best of a few page-segmentation modes (longest non-empty text)."""
     prepared = prepare(path)
     best = ''
     for psm in PSM_MODES:
         try:
-            out = subprocess.run(
-                ['tesseract', prepared, 'stdout', '--psm', psm],
-                capture_output=True, timeout=120, check=False)
+            out = subprocess.run(['tesseract', prepared, 'stdout', '--psm', psm],
+                                 capture_output=True, timeout=120, check=False)
         except subprocess.TimeoutExpired:
             continue
-        text = out.stdout.decode('utf-8', 'replace')
-        text = clean(text)
+        text = clean(out.stdout.decode('utf-8', 'replace'))
         if len(text) > len(best):
             best = text
-        if len(best) > 40:      # good enough, stop paying for more passes
+        if len(best) > 40:
             break
     if prepared != path:
         try:
@@ -102,25 +141,81 @@ def ocr(path):
     return best
 
 
-def clean(text):
-    text = text.replace('\x0c', '\n')
-    lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in text.splitlines()]
-    lines = [ln for ln in lines if ln]
-    return '\n'.join(lines)
+# ------------------------------------------------------------------------ VLM
 
-
-def digest(path, chunk=1 << 20):
-    """Content hash: Syncthing can touch mtimes and a re-sync rewrites the file
-    without changing a byte, so mtime is not evidence that anything changed."""
-    h = hashlib.sha256()
+def lm_up():
+    """Is LM Studio answering? Never starts it."""
     try:
-        with open(path, 'rb') as fh:
-            for block in iter(lambda: fh.read(chunk), b''):
-                h.update(block)
-    except OSError:
-        return None
-    return h.hexdigest()
+        with urllib.request.urlopen(LM_URL + '/v1/models', timeout=4) as r:
+            return r.status == 200
+    except Exception as exc:
+        lm_state['last_error'] = f'{type(exc).__name__}: {exc}'[:200]
+        return False
 
+
+def qwen(path):
+    """Run the vision model over one image. Raises on any failure."""
+    with open(path, 'rb') as fh:
+        b64 = base64.b64encode(fh.read()).decode()
+    mime = 'image/png' if path.lower().endswith('.png') else 'image/jpeg'
+    payload = {
+        'model': LM_MODEL,
+        'max_tokens': 900,
+        'temperature': 0,
+        'messages': [{'role': 'user', 'content': [
+            {'type': 'text', 'text': QWEN_PROMPT},
+            {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{b64}'}},
+        ]}],
+    }
+    req = urllib.request.Request(LM_URL + '/v1/chat/completions',
+                                 data=json.dumps(payload).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        data = json.load(r)
+    content = data['choices'][0]['message'].get('content') or ''
+    if not content.strip():
+        raise ValueError('empty completion')
+    return content.strip(), data.get('usage', {})
+
+
+def qwen_try(path, rel, entry):
+    """Attempt one VLM pass. Returns True when the entry gained a result."""
+    now = time.time()
+    if now < lm_state['cooldown_until']:
+        return False
+    if lm_state['up'] is None or not lm_state['up']:
+        lm_state['up'] = lm_up()
+        if not lm_state['up']:
+            log(f'VLM unavailable ({lm_state["last_error"] or "no response"}), '
+                f'retrying in {LM_RETRY}s')
+            lm_state['cooldown_until'] = now + LM_RETRY
+            return False
+        log('VLM reachable again')
+    try:
+        text, usage = qwen(path)
+    except Exception as exc:
+        lm_state['errors'] += 1
+        lm_state['last_error'] = f'{type(exc).__name__}: {exc}'[:200]
+        log(f'VLM error ({lm_state["errors"]}/{LM_MAX_ERRORS}) on {rel}: '
+            f'{lm_state["last_error"]}')
+        if lm_state['errors'] >= LM_MAX_ERRORS:
+            lm_state['up'] = False
+            lm_state['cooldown_until'] = time.time() + LM_COOLDOWN
+            log(f'backing off for {LM_COOLDOWN}s')
+        return False
+    lm_state['errors'] = 0
+    entry['qwen'] = {
+        'version': QWEN_VERSION,
+        'model': LM_MODEL,
+        'sha256': entry.get('sha256'),
+        'text': text,
+        'tokens': usage.get('total_tokens'),
+        'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+    }
+    return True
+
+
+# ---------------------------------------------------------------------- index
 
 def scan():
     found = {}
@@ -129,18 +224,16 @@ def scan():
         for name in filenames:
             if name.startswith('.') or name == 'memes.json':
                 continue
-            ext = os.path.splitext(name)[1].lower()
-            if ext not in IMAGE_EXT:
+            if os.path.splitext(name)[1].lower() not in IMAGE_EXT:
                 continue
-            full = os.path.join(dirpath, name)
             if SKIP_SUFFIX in name:
                 continue
+            full = os.path.join(dirpath, name)
             try:
                 st = os.stat(full)
             except FileNotFoundError:
                 continue
-            rel = os.path.relpath(full, ROOT)
-            found[rel] = (full, int(st.st_size), int(st.st_mtime))
+            found[os.path.relpath(full, ROOT)] = (full, int(st.st_size), int(st.st_mtime))
     return found
 
 
@@ -152,24 +245,31 @@ def load_index():
             raise ValueError('bad shape')
         return data
     except (FileNotFoundError, ValueError, json.JSONDecodeError):
-        return {'version': 1, 'files': {}}
+        return {'version': 2, 'files': {}}
 
 
 def save_index(data):
+    data['version'] = 2
     data['generated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     data['count'] = len(data['files'])
     data['indexed'] = sum(1 for v in data['files'].values() if v.get('ocr'))
+    data['vlm'] = {'model': LM_MODEL, 'analysed': sum(1 for v in data['files'].values() if v.get('qwen')),
+                   'reachable': bool(lm_state['up']),
+                   'last_error': lm_state['last_error'] or None}
     fd, tmp = tempfile.mkstemp(dir=ROOT, prefix='.memes-', suffix='.tmp')
     with os.fdopen(fd, 'w', encoding='utf-8') as fh:
         json.dump(data, fh, ensure_ascii=False, indent=1, sort_keys=True)
-    os.chmod(tmp, 0o644)                # mkstemp gives 0600; the other devices read this
+    os.chmod(tmp, 0o644)
     os.replace(tmp, INDEX)
 
 
+# ----------------------------------------------------------------------- main
+
 def main():
-    log(f'watching {ROOT} -> {INDEX} (poll {POLL}s)')
+    log(f'watching {ROOT} -> {INDEX} (poll {POLL}s, batch {BATCH}, vlm {LM_MODEL})')
     index = load_index()
     files = index['files']
+
     while True:
         found = scan()
         todo = []
@@ -177,51 +277,57 @@ def main():
         for rel, (full, size, mtime) in found.items():
             entry = files.get(rel)
             sha = digest(full)
-            if entry and sha and entry.get('sha256') == sha and entry.get('ocr_version') == OCR_VERSION:
-                if entry.get('present') is False:
-                    entry['present'] = True
-                    flags_changed = True
+            fresh = not entry or not sha or entry.get('sha256') != sha
+            if fresh:
+                todo.append((rel, full, size, mtime, sha, True))
                 continue
-            if (entry and sha and not entry.get('sha256') and entry.get('ocr_version') == OCR_VERSION
-                    and entry.get('size') == size):
-                # migrating from the size/mtime index: record the hash, keep the text
-                entry['sha256'] = sha
-                entry['mtime'] = mtime
+            if entry.get('present') is False:
+                entry['present'] = True
                 flags_changed = True
-                continue
-            todo.append((rel, full, size, mtime, sha))
-        # keep the text of files that are temporarily absent
+            need_ocr = entry.get('ocr_version') != OCR_VERSION
+            need_vlm = not (entry.get('qwen') and entry['qwen'].get('version') == QWEN_VERSION
+                            and entry['qwen'].get('sha256') == sha)
+            if need_ocr or need_vlm:
+                todo.append((rel, full, size, mtime, sha, need_ocr))
         for rel, entry in files.items():
             if rel not in found and entry.get('present', True):
                 entry['present'] = False
                 flags_changed = True
 
-        # brand-new files before re-reads, then a bounded slice
+        # never-seen images before re-reads, then a bounded slice
         todo.sort(key=lambda item: item[0] in files)
         if len(todo) > BATCH:
-            log(f'{len(todo)} image(s) to read, taking {BATCH} this pass')
+            log(f'{len(todo)} to process, taking {BATCH} this pass')
             todo = todo[:BATCH]
         elif todo:
-            log(f'{len(todo)} image(s) to read')
-        for count, (rel, full, size, mtime, sha) in enumerate(todo, 1):
-            started = time.time()
-            text = ocr(full)
-            files[rel] = {
-                'size': size,
-                'mtime': mtime,
-                'sha256': sha,
-                'ocr': text,
-                'chars': len(text),
-                'present': True,
-                'ocr_version': OCR_VERSION,
-                'read_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-            }
-            log(f'[{count}/{len(todo)}] {rel}: {len(text)} chars in {time.time() - started:.1f}s')
-            if count % 10 == 0:
-                save_index(index)
-        if todo or flags_changed:
+            log(f'{len(todo)} to process')
+
+        progress = False
+        for count, (rel, full, size, mtime, sha, need_ocr) in enumerate(todo, 1):
+            entry = files.get(rel) or {}
+            entry.update({'size': size, 'mtime': mtime, 'sha256': sha, 'present': True})
+            if need_ocr or entry.get('ocr_version') != OCR_VERSION:
+                started = time.time()
+                text = ocr(full)
+                entry.update({'ocr': text, 'chars': len(text), 'ocr_version': OCR_VERSION,
+                              'read_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
+                log(f'[{count}/{len(todo)}] ocr  {rel}: {len(text)} chars '
+                    f'in {time.time() - started:.1f}s')
+            files[rel] = entry
             save_index(index)
-            log(f'index saved: {len(files)} entries')
+            progress = True
+
+            if not (entry.get('qwen') and entry['qwen'].get('version') == QWEN_VERSION
+                    and entry['qwen'].get('sha256') == sha):
+                started = time.time()
+                if qwen_try(full, rel, entry):
+                    log(f'[{count}/{len(todo)}] vlm  {rel}: '
+                        f'{len(entry["qwen"]["text"])} chars in {time.time() - started:.1f}s')
+                    files[rel] = entry
+                    save_index(index)
+
+        if not progress and flags_changed:
+            save_index(index)
         time.sleep(POLL)
 
 
