@@ -45,7 +45,19 @@ SKIP_SUFFIX = '.sync-conflict'
 
 PSM_MODES = ('3', '6', '11')
 OCR_VERSION = 2          # bump to re-run every Tesseract reading
-QWEN_VERSION = 1         # bump to re-run every VLM analysis
+QWEN_VERSION = 1         # bump to re-run every still-image analysis
+GIF_VERSION = 1          # bump to re-run every animated-gif analysis
+GIF_SHORT_LIMIT = 10.0   # seconds: under this, sample every second
+GIF_SHORT_EVERY = 1.0
+GIF_LONG_EVERY = 3.0
+GIF_MAX_FRAMES = 16      # cost ceiling: each turn re-sends the history, so 16
+                         # frames fit inside the model's 20k context with room
+                         # for the descriptions; more would truncate
+GIF_FINAL_PROMPT = (
+    'Consider the full sequence of images as a contiguous animated gif. What '
+    'changed between frames? What is the animation depicting? Is the intent '
+    'intelligible based on what you have seen? Do not guess, describe '
+    'objectively what you can observe.')
 
 LM_URL = os.environ.get('LM_URL', 'http://192.168.69.132:1234')
 LM_MODEL = os.environ.get('LM_MODEL', 'qwen3-vl-8b@q8_0')
@@ -153,52 +165,146 @@ def lm_up():
         return False
 
 
-def qwen_image(path):
-    """Return (mime, base64) for the VLM.
+def frame_png(path, index=0):
+    """Render one frame of a (possibly animated) image to PNG bytes."""
+    from PIL import Image
+    im = Image.open(path)
+    im.seek(index)
+    im = im.convert('RGB')
+    buf = os.path.join(tempfile.gettempdir(), f'vlm-{os.getpid()}-{index}.png')
+    im.save(buf)
+    with open(buf, 'rb') as fh:
+        data = base64.b64encode(fh.read()).decode()
+    os.unlink(buf)
+    return data
 
-    Only PNG and JPEG go up as they are. Anything else (webp, gif, bmp, tiff)
-    is re-encoded to PNG first, because LM Studio answers 400 Bad Request for a
-    data URI whose declared type it will not decode — that failed every .webp
-    in the folder and, twice in a row, would have tripped the backoff.
+
+def qwen_image(path):
+    """Return (mime, base64) for a still image.
+
+    Only PNG and JPEG go up as they are. Anything else is re-encoded to PNG
+    first, because LM Studio answers 400 Bad Request for a data URI whose
+    declared type it will not decode — that failed every .webp and, twice in a
+    row, would have tripped the backoff.
     """
     ext = os.path.splitext(path)[1].lower()
     if ext in ('.png', '.jpg', '.jpeg'):
         with open(path, 'rb') as fh:
             return ('image/png' if ext == '.png' else 'image/jpeg',
                     base64.b64encode(fh.read()).decode())
+    return 'image/png', frame_png(path, 0)
+
+
+def gif_plan(path):
+    """Describe an animation: total frames and which ones to look at.
+
+    One frame per second up to 10s, then one every 3s — capped at GIF_MAX_FRAMES
+    so a long gif cannot run away with the day. Frames are addressed by their
+    real index, so "frame 7 of 40" is truthful even when only a few are shown.
+    """
     from PIL import Image
-    im = Image.open(path)
-    im.seek(0)
-    im = im.convert('RGB')
-    tmp = os.path.join(tempfile.gettempdir(), f'vlm-{os.getpid()}.png')
-    im.save(tmp)
-    with open(tmp, 'rb') as fh:
-        data = base64.b64encode(fh.read()).decode()
-    os.unlink(tmp)
-    return 'image/png', data
+    try:
+        im = Image.open(path)
+        total = getattr(im, 'n_frames', 1)
+        if total <= 1:
+            return None
+        # total length from per-frame delays; PIL reports ms per frame
+        total_ms = 0
+        for i in range(total):
+            im.seek(i)
+            total_ms += im.info.get('duration', 0) or 0
+        seconds = total_ms / 1000.0 if total_ms else total * 0.1
+    except Exception:
+        return None
+    every = GIF_SHORT_EVERY if seconds < GIF_SHORT_LIMIT else GIF_LONG_EVERY
+    wanted, t = [], 0.0
+    while t < seconds and len(wanted) < GIF_MAX_FRAMES:
+        wanted.append(min(int(round(t / max(seconds, 0.001) * (total - 1))), total - 1))
+        t += every
+    if not wanted or wanted[0] != 0:
+        wanted.insert(0, 0)
+    wanted = sorted(set(wanted))
+    return {'total': total, 'seconds': round(seconds, 1), 'indices': wanted}
 
 
-def qwen(path):
-    """Run the vision model over one image. Raises on any failure."""
-    mime, b64 = qwen_image(path)
-    payload = {
-        'model': LM_MODEL,
-        'max_tokens': 900,
-        'temperature': 0,
-        'messages': [{'role': 'user', 'content': [
-            {'type': 'text', 'text': QWEN_PROMPT},
-            {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{b64}'}},
-        ]}],
-    }
+def chat(messages, max_tokens=900):
+    """One completion against LM Studio; returns (text, usage)."""
+    payload = {'model': LM_MODEL, 'max_tokens': max_tokens, 'temperature': 0,
+               'messages': messages}
     req = urllib.request.Request(LM_URL + '/v1/chat/completions',
                                  data=json.dumps(payload).encode(),
                                  headers={'Content-Type': 'application/json'})
     with urllib.request.urlopen(req, timeout=300) as r:
         data = json.load(r)
-    content = data['choices'][0]['message'].get('content') or ''
-    if not content.strip():
+    content = (data['choices'][0]['message'].get('content') or '').strip()
+    if not content:
         raise ValueError('empty completion')
-    return content.strip(), data.get('usage', {})
+    return content, data.get('usage', {})
+
+
+def qwen_still(path):
+    mime, b64 = qwen_image(path)
+    text, usage = chat([{'role': 'user', 'content': [
+        {'type': 'text', 'text': QWEN_PROMPT},
+        {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{b64}'}},
+    ]}])
+    return {'mode': 'single', 'text': text, 'tokens': usage.get('total_tokens')}
+
+
+def qwen_gif(path):
+    """Walk a gif frame by frame in ONE conversation, then ask what changed.
+
+    Every frame is a separate user turn carrying the full description prompt
+    plus "This is frame X of Y", so the model sees each one independently but
+    keeps the thread. The closing turn is text-only and asks for the animation
+    as a whole.
+    """
+    plan = gif_plan(path)
+    if not plan:
+        return qwen_still(path)
+    messages, frames, tokens = [], [], 0
+    for n, idx in enumerate(plan['indices'], 1):
+        b64 = frame_png(path, idx)
+        messages.append({'role': 'user', 'content': [
+            {'type': 'text', 'text': f'This is frame {idx + 1} of {plan["total"]} '
+                                     f'in an animated gif.\n\n{QWEN_PROMPT}'},
+            {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{b64}'}},
+        ]})
+        text, usage = chat(messages)
+        tokens += usage.get('total_tokens') or 0
+        messages.append({'role': 'assistant', 'content': text})
+        frames.append({'n': idx + 1, 'of': plan['total'], 'text': text})
+    messages.append({'role': 'user', 'content': GIF_FINAL_PROMPT})
+    summary, usage = chat(messages)
+    tokens += usage.get('total_tokens') or 0
+    blob = '\n\n'.join(f'[frame {f["n"]}/{f["of"]}] {f["text"]}' for f in frames)
+    return {'mode': 'gif', 'text': blob + '\n\n[animation] ' + summary,
+            'summary': summary, 'frames': frames, 'tokens': tokens,
+            'gif_version': GIF_VERSION,
+            'seconds': plan['seconds'], 'sampled': len(plan['indices'])}
+
+
+def is_animated(path):
+    if os.path.splitext(path)[1].lower() not in ('.gif', '.webp'):
+        return False
+    try:
+        from PIL import Image
+        return getattr(Image.open(path), 'n_frames', 1) > 1
+    except Exception:
+        return False
+
+
+def vlm_current(q, sha, path):
+    """Is this entry's VLM block up to date for this file?
+
+    Stills and animations are versioned separately so bumping the gif handling
+    does not re-run 700 single images.
+    """
+    if not q or q.get('sha256') != sha:
+        return False
+    if is_animated(path):
+        return q.get('mode') == 'gif' and q.get('gif_version') == GIF_VERSION
+    return q.get('mode', 'single') == 'single' and q.get('version') == QWEN_VERSION
 
 
 def qwen_try(path, rel, entry):
@@ -215,7 +321,7 @@ def qwen_try(path, rel, entry):
             return False
         log('VLM reachable again')
     try:
-        text, usage = qwen(path)
+        result = qwen_gif(path) if is_animated(path) else qwen_still(path)
     except Exception as exc:
         lm_state['errors'] += 1
         lm_state['last_error'] = f'{type(exc).__name__}: {exc}'[:200]
@@ -231,9 +337,8 @@ def qwen_try(path, rel, entry):
         'version': QWEN_VERSION,
         'model': LM_MODEL,
         'sha256': entry.get('sha256'),
-        'text': text,
-        'tokens': usage.get('total_tokens'),
         'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        **result,
     }
     return True
 
@@ -308,8 +413,7 @@ def main():
                 entry['present'] = True
                 flags_changed = True
             need_ocr = entry.get('ocr_version') != OCR_VERSION
-            need_vlm = not (entry.get('qwen') and entry['qwen'].get('version') == QWEN_VERSION
-                            and entry['qwen'].get('sha256') == sha)
+            need_vlm = not vlm_current(entry.get('qwen'), sha, full)
             if need_ocr or need_vlm:
                 todo.append((rel, full, size, mtime, sha, need_ocr))
         for rel, entry in files.items():
@@ -340,8 +444,7 @@ def main():
             save_index(index)
             progress = True
 
-            if not (entry.get('qwen') and entry['qwen'].get('version') == QWEN_VERSION
-                    and entry['qwen'].get('sha256') == sha):
+            if not vlm_current(entry.get('qwen'), sha, full):
                 started = time.time()
                 if qwen_try(full, rel, entry):
                     log(f'[{count}/{len(todo)}] vlm  {rel}: '

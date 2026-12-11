@@ -1,4 +1,4 @@
-# memes-ocr
+# meme-librarian
 
 Index for the Syncthing-shared memes folder on cheetobox, with two analyses per image.
 
