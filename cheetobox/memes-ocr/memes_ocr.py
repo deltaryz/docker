@@ -153,11 +153,34 @@ def lm_up():
         return False
 
 
+def qwen_image(path):
+    """Return (mime, base64) for the VLM.
+
+    Only PNG and JPEG go up as they are. Anything else (webp, gif, bmp, tiff)
+    is re-encoded to PNG first, because LM Studio answers 400 Bad Request for a
+    data URI whose declared type it will not decode — that failed every .webp
+    in the folder and, twice in a row, would have tripped the backoff.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext in ('.png', '.jpg', '.jpeg'):
+        with open(path, 'rb') as fh:
+            return ('image/png' if ext == '.png' else 'image/jpeg',
+                    base64.b64encode(fh.read()).decode())
+    from PIL import Image
+    im = Image.open(path)
+    im.seek(0)
+    im = im.convert('RGB')
+    tmp = os.path.join(tempfile.gettempdir(), f'vlm-{os.getpid()}.png')
+    im.save(tmp)
+    with open(tmp, 'rb') as fh:
+        data = base64.b64encode(fh.read()).decode()
+    os.unlink(tmp)
+    return 'image/png', data
+
+
 def qwen(path):
     """Run the vision model over one image. Raises on any failure."""
-    with open(path, 'rb') as fh:
-        b64 = base64.b64encode(fh.read()).decode()
-    mime = 'image/png' if path.lower().endswith('.png') else 'image/jpeg'
+    mime, b64 = qwen_image(path)
     payload = {
         'model': LM_MODEL,
         'max_tokens': 900,
