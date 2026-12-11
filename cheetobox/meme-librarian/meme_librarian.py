@@ -46,7 +46,7 @@ SKIP_SUFFIX = '.sync-conflict'
 PSM_MODES = ('3', '6', '11')
 OCR_VERSION = 2          # bump to re-run every Tesseract reading
 QWEN_VERSION = 1         # bump to re-run every still-image analysis
-GIF_VERSION = 4          # bump to re-run every animated-gif analysis
+GIF_VERSION = 5          # bump to re-run every animated-gif analysis
 # Per-frame turns get a length cap so a long gif does not produce 16 essays:
 # the picture description is two sentences, the transcription is unlimited.
 GIF_FRAME_NOTE = ('Keep the description of the picture itself to at most two '
@@ -203,9 +203,11 @@ def qwen_image(path):
 def gif_plan(path):
     """Describe an animation: total frames and which ones to look at.
 
-    One frame per second up to 10s, then one every 3s — capped at GIF_MAX_FRAMES
-    so a long gif cannot run away with the day. Frames are addressed by their
-    real index, so "frame 7 of 40" is truthful even when only a few are shown.
+    First and last frame are always included (deltaryz: the punchline often only
+    exists for half a second at the end), plus one frame per second up to 10s and
+    one every 3s beyond. Capped at GIF_MAX_FRAMES by thinning the middle evenly,
+    never by dropping the ends. Frames are addressed by real index, so "frame 7
+    of 40" stays truthful when only a few are shown.
     """
     from PIL import Image
     try:
@@ -213,7 +215,6 @@ def gif_plan(path):
         total = getattr(im, 'n_frames', 1)
         if total <= 1:
             return None
-        # total length from per-frame delays; PIL reports ms per frame
         total_ms = 0
         for i in range(total):
             im.seek(i)
@@ -222,13 +223,20 @@ def gif_plan(path):
     except Exception:
         return None
     every = GIF_SHORT_EVERY if seconds < GIF_SHORT_LIMIT else GIF_LONG_EVERY
-    wanted, t = [], 0.0
-    while t < seconds and len(wanted) < GIF_MAX_FRAMES:
-        wanted.append(min(int(round(t / max(seconds, 0.001) * (total - 1))), total - 1))
+    wanted, t = {0, total - 1}, 0.0
+    while t < seconds:
+        wanted.add(min(int(round(t / max(seconds, 0.001) * (total - 1))), total - 1))
         t += every
-    if not wanted or wanted[0] != 0:
-        wanted.insert(0, 0)
-    wanted = sorted(set(wanted))
+    wanted = sorted(wanted)
+    if len(wanted) > GIF_MAX_FRAMES:
+        keep = [wanted[0]]
+        inner = wanted[1:-1]
+        budget = GIF_MAX_FRAMES - 2
+        if budget > 0 and inner:
+            step = len(inner) / budget
+            keep += [inner[min(int(i * step), len(inner) - 1)] for i in range(budget)]
+        keep.append(wanted[-1])
+        wanted = sorted(set(keep))
     return {'total': total, 'seconds': round(seconds, 1), 'indices': wanted}
 
 
