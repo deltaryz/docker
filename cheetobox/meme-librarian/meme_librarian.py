@@ -46,7 +46,12 @@ SKIP_SUFFIX = '.sync-conflict'
 PSM_MODES = ('3', '6', '11')
 OCR_VERSION = 2          # bump to re-run every Tesseract reading
 QWEN_VERSION = 1         # bump to re-run every still-image analysis
-GIF_VERSION = 1          # bump to re-run every animated-gif analysis
+GIF_VERSION = 4          # bump to re-run every animated-gif analysis
+# Per-frame turns get a length cap so a long gif does not produce 16 essays:
+# the picture description is two sentences, the transcription is unlimited.
+GIF_FRAME_NOTE = ('Keep the description of the picture itself to at most two '
+                  'sentences. The transcription of any text is not counted '
+                  'against that limit and may be as complete as needed.')
 GIF_SHORT_LIMIT = 10.0   # seconds: under this, sample every second
 GIF_SHORT_EVERY = 1.0
 GIF_LONG_EVERY = 3.0
@@ -262,24 +267,31 @@ def qwen_gif(path):
     plan = gif_plan(path)
     if not plan:
         return qwen_still(path)
-    messages, frames, tokens = [], [], 0
+    messages, frames, numbers, tokens = [], [], [], 0
     for n, idx in enumerate(plan['indices'], 1):
         b64 = frame_png(path, idx)
         messages.append({'role': 'user', 'content': [
             {'type': 'text', 'text': f'This is frame {idx + 1} of {plan["total"]} '
-                                     f'in an animated gif.\n\n{QWEN_PROMPT}'},
+                                     f'in an animated gif.\n\n{QWEN_PROMPT}\n\n'
+                                     f'{GIF_FRAME_NOTE}'},
             {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{b64}'}},
         ]})
         text, usage = chat(messages)
         tokens += usage.get('total_tokens') or 0
         messages.append({'role': 'assistant', 'content': text})
-        frames.append({'n': idx + 1, 'of': plan['total'], 'text': text})
-    messages.append({'role': 'user', 'content': GIF_FINAL_PROMPT})
+        frames.append(text)
+        numbers.append(idx + 1)
+    messages.append({'role': 'user', 'content': GIF_FINAL_PROMPT + ' Length is '
+                                                    'not limited here.'})
     summary, usage = chat(messages)
     tokens += usage.get('total_tokens') or 0
-    blob = '\n\n'.join(f'[frame {f["n"]}/{f["of"]}] {f["text"]}' for f in frames)
-    return {'mode': 'gif', 'text': blob + '\n\n[animation] ' + summary,
-            'summary': summary, 'frames': frames, 'tokens': tokens,
+    # Fields are kept strictly separate (deltaryz's spec): `summary` is the
+    # animation-level description on its own, `frames` is a plain array of one
+    # string per sampled frame, and `frame_numbers` says which frames those were.
+    # Nothing is concatenated into `text` for gifs.
+    return {'mode': 'gif', 'summary': summary,
+            'frames': frames, 'frame_numbers': numbers,
+            'total_frames': plan['total'], 'tokens': tokens,
             'gif_version': GIF_VERSION,
             'seconds': plan['seconds'], 'sampled': len(plan['indices'])}
 
@@ -447,8 +459,10 @@ def main():
             if not vlm_current(entry.get('qwen'), sha, full):
                 started = time.time()
                 if qwen_try(full, rel, entry):
-                    log(f'[{count}/{len(todo)}] vlm  {rel}: '
-                        f'{len(entry["qwen"]["text"])} chars in {time.time() - started:.1f}s')
+                    result = entry['qwen']
+                    size = len(result.get('text') or result.get('summary') or '')
+                    log(f'[{count}/{len(todo)}] vlm  {rel}: {size} chars '
+                        f'in {time.time() - started:.1f}s')
                     files[rel] = entry
                     save_index(index)
 
