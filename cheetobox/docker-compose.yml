@@ -133,9 +133,10 @@ services:
       - /dev/dri:/dev/dri
     restart: always
 
-  # Gluetun VPN (Mullvad, WireGuard, Stockholm). Uses ATYBOX's device key, not
-  # doritobox's: atybox's download stack is being retired, so its device slot
-  # and its key move here (deltaryz, 2026-10-31). Key/address live in ./.env.
+  # Gluetun VPN (ProtonVPN, WireGuard, Sweden). Migrated off Mullvad
+  # (deltaryz, 2026-12-16): the Proton key comes from a WireGuard config
+  # generated with NAT-PMP enabled, which is what lets VPN_PORT_FORWARDING
+  # work. Key/address live in ./.env.
   vpn:
     image: qmcgaw/gluetun:latest
     container_name: vpn
@@ -144,12 +145,19 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     environment:
-      - VPN_SERVICE_PROVIDER=mullvad
+      - VPN_SERVICE_PROVIDER=protonvpn
       - VPN_TYPE=wireguard
       - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY}   # ./.env
       - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES}       # ./.env
       - UPDATER_PERIOD=12h
-      - SERVER_CITIES=Stockholm
+      - SERVER_COUNTRIES=Sweden
+      - PORT_FORWARD_ONLY=on
+      # Proton hands out a random port over NAT-PMP and gluetun renews the
+      # 60s lease; the hooks below push it into qBittorrent (pf-up.sh) and
+      # clear it again on teardown (pf-down.sh). Port changes on reconnect.
+      - VPN_PORT_FORWARDING=on
+      - "VPN_PORT_FORWARDING_UP_COMMAND=/bin/sh -c '/gluetun/pf-up.sh {{PORT}}'"
+      - "VPN_PORT_FORWARDING_DOWN_COMMAND=/bin/sh -c '/gluetun/pf-down.sh'"
       - DNS_ADDRESS=1.1.1.1
       # let the namespace's containers reach the LAN: qBittorrent's search
       # plugin has to talk to Jackett on this host at 192.168.69.222:9117.
@@ -160,6 +168,8 @@ services:
       - HEALTH_SMALL_CHECK_TYPE=dns
     volumes:
       - ./gluetun_config:/gluetun
+      - ./gluetun-pf-up.sh:/gluetun/pf-up.sh:ro
+      - ./gluetun-pf-down.sh:/gluetun/pf-down.sh:ro
     ports:
       - "8090:8090"   # qBittorrent Web UI (VueTorrent)
       - "6767:6789"   # nzbget Web UI: host 6767 (6789 is unifi's) -> the
